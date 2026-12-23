@@ -227,7 +227,7 @@
       <div class="source-line">${accountingSources.map(kind=>{
         const loaded=state.uploads[kind];
         const optional=kind==='credits';
-        return `<div class="source ${loaded?'done':''}"><h3 class="source-name">${sourceLabels[kind]}${optional?' (optional)':''}</h3><div class="source-status ${loaded?'good':''}" ${loaded?`title="${escape(loaded)}"`:''}>${loaded?`✓ Uploaded · ${countLabel(state[kind].length,'record')}`:busy===kind?'Reading file…':optional?'Optional':'Awaiting upload'}</div>${`<div class="actions">${fileButton(kind,loaded?'Replace':'Upload',Boolean(busy)||Boolean(loaded&&reviewLocked()))}</div><small class="muted">${optional?'Excel or CSV':'PDF, Excel or CSV'}</small>`}</div>`;
+        return `<div class="source ${loaded?'done':''}"><h3 class="source-name">${sourceLabels[kind]}${optional?' (optional)':''}</h3><div class="source-status ${loaded?'good':''}" ${loaded?`title="${escape(loaded)}"`:''}>${loaded?`✓ Uploaded · ${countLabel(state[kind].length,'record')}`:busy===kind?'Reading file…':optional?'Optional':'Awaiting upload'}</div>${`<div class="actions">${fileButton(kind,loaded?'Replace':'Upload',Boolean(busy)||Boolean(loaded&&reviewLocked()))}</div><small class="muted">${optional?'Key 2 PDF, Excel or CSV':'PDF, Excel or CSV'}</small>`}</div>`;
       }).join('')}${renderOutletSource(unlocked,outletCount)}</div></div></section>
       <section class="panel" aria-labelledby="bank-title"><div class="panel-head"><h2 id="bank-title">Upload bank statement</h2>${completed?'<span class="counter">✓ Check complete</span>':''}</div><div class="panel-body">
         ${unlocked?`<div class="bank-actions">${fileButton('bank',state.checked?'Replace Statement':'Upload Statement',Boolean(busy)||reviewLocked())}${state.bank.length&&!state.checked?`<button class="button secondary" data-run-existing ${busy?'disabled':''}>Check ${state.bank.length} Loaded Receipts</button>`:''}<span class="formats">Public Bank PDF, Excel or CSV</span></div>`:`<div class="bank-actions">${fileButton('bank','Upload Statement',true)}<p class="bank-wait">${count===required.length?'Correct the accounting files to continue.':'Upload the Debtor List and Outstanding Invoice List first.'}</p></div>`}
@@ -902,6 +902,41 @@
     }
   }
 
+  // Only ask for digits missing from the PDF. Never invent a CN reference.
+  async function completeCreditNumbers(rows){
+    const missing=rows.filter(row=>row.incomplete);
+    if(!missing.length)return;
+    const dialog=document.createElement('dialog');
+    dialog.style.cssText='max-height:85vh;overflow:auto;width:min(620px,94vw);padding:20px';
+    dialog.innerHTML=`<form><h2>Check credit note numbers</h2>
+      <p>AutoCount cut off the last digit on ${missing.length} available credit notes. Check each number in AutoCount before importing.</p>
+      ${missing.map(row=>`<label style="display:block;margin:12px 0">Page ${row.page} · ${escape(row.date)} · ${escape(row.code)} · ${escape(row.currency)} ${(row.available/100).toFixed(2)}
+        <br><strong>${escape(row.number)}</strong><input aria-label="Last digit of ${escape(row.number)}" style="width:3em;margin-left:3px" required inputmode="numeric" pattern="[0-9]" maxlength="1" autocomplete="off"></label>`).join('')}
+      <p role="alert"></p><button type="button" class="button secondary">Cancel</button> <button class="button" type="submit">Import verified numbers</button></form>`;
+    document.body.append(dialog);
+    try{
+      await new Promise((resolve,reject)=>{
+        dialog.oncancel=dialog.querySelector('button').onclick=()=>reject(new Error('Credit note import cancelled. Nothing was changed.'));
+        dialog.querySelector('form').onsubmit=event=>{
+          event.preventDefault();
+          const digits=Array.from(dialog.querySelectorAll('input'),input=>input.value);
+          const numbers=new Set(rows.filter(r=>!r.incomplete).map(r=>r.number.toUpperCase()));
+          for(const [i,row] of missing.entries()){
+            const number=row.number.toUpperCase()+digits[i];
+            if(numbers.has(number)){
+              dialog.querySelector('[role=alert]').textContent='Duplicate credit note '+number+'. Check the digits.';
+              return;
+            }
+            numbers.add(number);
+          }
+          missing.forEach((row,i)=>{row.number+=digits[i];delete row.incomplete;delete row.page;delete row.date;});
+          resolve();
+        };
+        dialog.showModal();
+      });
+    }finally{dialog.remove();}
+  }
+
   async function importSource(input,kind,recheckAfter=true){
     const file=input.files[0];
     if(!file||busy)return;
@@ -911,6 +946,7 @@
     let recheck=false;
     try {
       const rows=await I.readFile(kind,file);
+      if(kind==='credits')await completeCreditNumbers(rows);
       if(['debtors','invoices','advice'].includes(kind)&&Array.isArray(rows)&&!rows.length)throw new Error(`The ${sourceLabels[kind]} file has no valid records.`);
       const next={...state,checked:false,uploads:{...state.uploads,[kind]:file.name},source:state.source||'Uploaded sources'};
       if(kind==='advice'&&!Array.isArray(rows)){

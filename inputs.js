@@ -187,6 +187,70 @@
     return map;
   }
 
+  // AutoCount offsets dates and names slightly from the amounts on the same line.
+  // Read the whole report before deciding which notes have an unused balance.
+  function creditPdf(pages){
+    const notes=[], seen=new Set();
+    let count=null,total=null,detail=false,pending=false;
+    const money=/^(?:-?[\d,]+\.\d{2}|\([\d,]+\.\d{2}\))$/;
+    const date=/^\d{1,2}\/\d{1,2}\/\d{4}$/;
+    const clipped=n=>/^[A-Z]+-\d{4}-\d{3}$/i.test(n);
+    function fail(page,why){
+      throw new Error('Credit Note PDF, page '+page+': '+why+'. Nothing was imported.');
+    }
+    for(const [i,cells] of pages.entries()){
+      const page=i+1, lines=[];
+      for(const cell of cells.filter(c=>c.text).sort((a,b)=>b.y-a.y)){
+        if(!lines.length||lines.at(-1)[0].y-cell.y>3)lines.push([]);
+        lines.at(-1).push(cell);
+      }
+      for(const line of lines){
+        const t=line.sort((a,b)=>a.x-b.x).map(c=>c.text);
+        if(t.includes('Count:')||t.includes('Total :')){
+          if(t.includes('Count:')){
+            if(count!==null)fail(page,'duplicate count');
+            count=Number(t[t.indexOf('Count:')+1]?.replaceAll(',',''));
+          }
+          if(t.includes('Total :')){
+            if(total!==null||!money.test(t.at(-1)))fail(page,'invalid total');
+            total=C.cents(t.at(-1));
+          }
+          continue;
+        }
+        if(t.includes('Paid Amount')||t.includes('Original Amount')){
+          if(!t.includes('Paid Amount')||!t.includes('Original Amount')||!t.includes('Outstanding'))fail(page,'incomplete knock-off headings');
+          detail=true;pending=true;
+          continue;
+        }
+        if(t.includes('Report From:')||t.includes('Report From: ')||t.includes('Local Amount'))continue;
+        const amounts=t.filter(x=>money.test(x));
+        if(!amounts.length&&!date.test(t[0]))continue;
+        if(total!==null)fail(page,'transaction after total');
+        if(date.test(t[0])&&t.length>=7&&/^\d{3,5}-[A-Z0-9]+$/i.test(t[2])&&/^[A-Z]{3}$/.test(t.at(-4))&&/^[\d,.]+$/.test(t.at(-3))&&t.slice(-2).every(x=>money.test(x))){
+          if(pending)fail(page,'missing knock-off row');
+          const number=t[1], code=t[2].toUpperCase(), currency=t.at(-4);
+          const original=C.cents(t.at(-2)), local=C.cents(t.at(-1));
+          if(original<0||local<0||!number)fail(page,'invalid credit amount or number');
+          if(!clipped(number)&&seen.has(number.toUpperCase()))fail(page,'duplicate credit note '+number);
+          seen.add(number.toUpperCase());
+          notes.push({number,code,currency,original,local,used:0,date:t[0],page});
+        }else if(detail&&notes.length&&date.test(t[0])&&t.length===5&&t.slice(2).every(x=>money.test(x))){
+          const note=notes.at(-1), paid=C.cents(t[4]);
+          if(paid<0||paid>C.cents(t[2])||note.used+paid>note.original)fail(page,'invalid Paid Amount for '+note.number);
+          note.used+=paid;
+          pending=false;
+        }else fail(page,'unrecognized credit or knock-off row');
+      }
+    }
+    if(pending||!notes.length||count!==notes.length||total!==C.sum(notes.map(n=>n.local)))
+      throw new Error('Incomplete Credit Note PDF. Check the knock-off rows, count and total. Nothing was imported.');
+    if(!detail&&notes.some(n=>clipped(n.number)))throw new Error('AutoCount cut off credit note numbers. Use the Key 2 PDF with KnockOff Detail or Excel.');
+    return notes.filter(n=>n.original>n.used).map(n=>({
+      number:n.number,code:n.code,invoice:'',currency:n.currency,available:n.original-n.used,
+      ...(clipped(n.number)?{incomplete:true,date:n.date,page:n.page}:{})
+    }));
+  }
+
   async function readAutoCountPdf(kind,buffer,onPage=()=>{}){
     const expected=autoCountReports[kind];
     const failure=`This PDF could not be read as an AutoCount ${expected.title}. Export that report from AutoCount as PDF, or upload it as Excel or CSV.`;
@@ -194,7 +258,7 @@
     if(!source.startsWith('%PDF-')||/\/Encrypt\s+\d+\s+0\s+R/.test(source))throw new Error(failure);
     const pages=pdfPageOrder(source,failure), glyphs=new Map();
     const money=/^\(?-?[\d,]+\.\d{2}\)?$/, date=/^\d{2}\/\d{2}\/\d{4}$/, code=/^\d{3,5}-[A-Z0-9]+$/i;
-    const rows=[];
+    const rows=[], creditPages=[];
     let currency='', subtotal=0, open=kind==='credits', stated=null;
     for(let index=0;index<pages.length;index++){
       const page=pages[index];
@@ -221,7 +285,11 @@
       if(title!==expected)throw new Error(`This is the AutoCount ${title.title}. Upload it under ${title.label}.`);
       const marker=cells.map(cell=>/^Page (\d+) of (\d+)$/.exec(cell.text)).find(Boolean);
       if(!marker||Number(marker[1])!==index+1||Number(marker[2])!==pages.length)throw new Error('Some pages of this report are missing or out of order. Export the full report again.');
-      if(cells.some(cell=>cell.text==='Paid Amount'||cell.text==='Original Amount'))throw new Error('This report includes knock-off details. Export the AR Credit Note Listing without them.');
+      if(kind==='credits'){
+        creditPages.push(cells);
+        onPage((index+1)/pages.length);
+        continue;
+      }
       const groups=[];
       for(const cell of cells.sort((a,b)=>b.y-a.y||a.x-b.x)){
         const group=groups.at(-1);
@@ -242,9 +310,6 @@
             rows.push([text[2],text[3],text[1],text[0],text[6],currency,text[4],text[8]]);
             subtotal+=C.cents(text[9]);
           }else if(date.test(text[0]))throw new Error(failure);
-        }else if(text.length===6&&code.test(text[1])&&/^[A-Z]{3}$/.test(text[2])&&money.test(text[4])&&money.test(text[5])){
-          rows.push([text[0],text[1],'',text[2],text[4]]);
-          subtotal+=C.cents(text[5]);
         }
         if(kind==='debtors')continue;
         if(text.includes('Count:'))stated=Number(text[text.indexOf('Count:')+1]?.replaceAll(',',''));
@@ -257,8 +322,8 @@
       }
       onPage((index+1)/pages.length);
     }
+    if(kind==='credits')return creditPdf(creditPages);
     if(!rows.length||open||stated!==null&&stated!==rows.length)throw new Error(failure);
-    if(kind==='credits'&&rows.some(row=>/^[A-Z]+-\d{4}-\d{3}$/i.test(row[0])))throw new Error('AutoCount cuts the last digit off the credit note numbers in this PDF, so they cannot be used safely. Nothing was imported. In AutoCount, export AR Credit Note Listing with KnockOff Detail to Excel instead.');
     return C.parseTable(kind,[C.columns[kind],...rows]);
   }
 
